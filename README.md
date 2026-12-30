@@ -1,3 +1,26 @@
+# file-roller-dnd
+
+A fork of [File Roller](https://gitlab.gnome.org/GNOME/file-roller) that brings
+back drag-and-drop extraction on Wayland.
+
+## What this fork changes
+
+* Drag files and folders from an open archive and drop them in Nautilus to
+  extract them there. The extraction starts when you drop the files.
+* Dragging a selected row drags the whole selection, and the selected files
+  follow the pointer (the first 10, then the number of the others).
+* Files dropped on the window they were dragged from are not added to the
+  archive again.
+* A wrong password for a zip archive is recognized with recent versions of
+  7-Zip, so the password is asked again.
+
+The changes are in the `dnd-extract` branch. Tested with Nautilus 51.2 in a
+GNOME Wayland session.
+
+The original README follows.
+
+---
+
 # File Roller
 
 An archive manager utility for the GNOME Environment.
