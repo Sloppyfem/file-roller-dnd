@@ -22,7 +22,9 @@
 #include <config.h>
 #include <adwaita.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <glib/gi18n.h>
+#include <glib/gstdio.h>
 #include <gio/gio.h>
 #include <gtk/gtk.h>
 #include <gdk/gdk.h>
@@ -37,6 +39,7 @@
 #include "fr-marshal.h"
 #include "fr-archive.h"
 #include "fr-command.h"
+#include "fr-drag-content.h"
 #include "fr-error.h"
 #include "fr-new-archive-dialog.h"
 #include "fr-window.h"
@@ -113,6 +116,70 @@ typedef enum {
 	DIALOG_RESPONSE_OPEN_DESTINATION_FOLDER,
 	DIALOG_RESPONSE_ADD_TO_ARCHIVE,
 } DialogResponse;
+
+
+/* -- DraggedData -- */
+
+
+typedef struct {
+	int            refs;
+	FrWindow      *window;
+	FrDragContent *content;
+	GList         *file_list;  /* char* list, the files to extract. */
+	GList         *items;      /* char* list, archive paths of the dragged rows. */
+	GFile         *temp_dir;
+} DraggedData;
+
+
+static DraggedData *
+dragged_data_new (FrWindow *window)
+{
+	DraggedData *data;
+
+	data = g_new0 (DraggedData, 1);
+	data->refs = 1;
+	data->window = window;
+	data->content = fr_drag_content_new ();
+
+	return data;
+}
+
+
+static DraggedData *
+dragged_data_ref (DraggedData *data)
+{
+	data->refs++;
+	return data;
+}
+
+
+/* Answer the pending requests, if any, without giving any file. */
+static void
+dragged_data_cancel (DraggedData *data)
+{
+	g_autoptr (GError) error = NULL;
+
+	if (! fr_drag_content_is_pending (data->content))
+		return;
+
+	error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Extraction cancelled");
+	fr_drag_content_set_error (data->content, error);
+}
+
+
+static void
+dragged_data_unref (DraggedData *data)
+{
+	if ((data == NULL) || (--data->refs > 0))
+		return;
+
+	dragged_data_cancel (data);
+	g_object_unref (data->content);
+	_g_string_list_free (data->file_list);
+	_g_string_list_free (data->items);
+	_g_object_unref (data->temp_dir);
+	g_free (data);
+}
 
 
 /* -- FrClipboardData -- */
@@ -297,13 +364,14 @@ typedef struct {
 
 	/* dragged files data */
 
-	GFile            *drag_destination_folder;
-	char             *drag_base_dir;
-	GError           *drag_error;
-	GList            *drag_file_list;        /* the list of files we are
-						  * dragging*/
-	gboolean	  dnd_extract_is_running;
-	gboolean	  dnd_extract_finished_with_error;
+	DraggedData      *dragged_data;
+	GdkDrag          *drag;                  /* the current drag, if started
+						  * from this window. */
+	GtkTreePath      *drag_pressed_path;     /* row to select when the
+						  * button is released. */
+	GList            *drag_temp_dirs;        /* GFile list, the folders to
+						  * delete when the window is
+						  * closed. */
 
 	/* progress dialog data */
 
@@ -511,10 +579,6 @@ fr_window_free_private_data (FrWindow *window)
 
 	fr_window_free_open_files (window);
 
-	g_clear_error (&private->drag_error);
-	_g_string_list_free (private->drag_file_list);
-	private->drag_file_list = NULL;
-
 	g_free (private->last_location);
 	g_free (private->location_before_filter);
 
@@ -618,6 +682,28 @@ fr_window_present_dialog_if_created (FrWindow   *window,
 	}
 
 	return FALSE;
+}
+
+
+static void remove_temp_dirs_async (GList *temp_dirs);
+
+
+static void
+fr_window_dispose (GObject *object)
+{
+	FrWindow *window = FR_WINDOW (object);
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+
+	if (private->dragged_data != NULL) {
+		dragged_data_cancel (private->dragged_data);
+		dragged_data_unref (private->dragged_data);
+		private->dragged_data = NULL;
+	}
+	g_clear_object (&private->drag);
+	g_clear_pointer (&private->drag_pressed_path, gtk_tree_path_free);
+	remove_temp_dirs_async (g_steal_pointer (&private->drag_temp_dirs));
+
+	G_OBJECT_CLASS (fr_window_parent_class)->dispose (object);
 }
 
 
@@ -800,6 +886,7 @@ fr_window_class_init (FrWindowClass *klass)
 			      ready_types);
 
 	gobject_class = G_OBJECT_CLASS (klass);
+	gobject_class->dispose = fr_window_dispose;
 	gobject_class->finalize = fr_window_finalize;
 
 	widget_class = GTK_WIDGET_CLASS (klass);
@@ -813,8 +900,6 @@ fr_window_init (FrWindow *window)
 {
 	FrWindowPrivate *private = fr_window_get_instance_private (window);
 	private->update_dropped_files = FALSE;
-	private->dnd_extract_is_running = FALSE;
-	private->dnd_extract_finished_with_error = FALSE;
 	private->filter_mode = FALSE;
 	private->use_progress_dialog = TRUE;
 	private->batch_title = NULL;
@@ -3499,6 +3584,11 @@ row_activated_cb (GtkTreeView       *tree_view,
 }
 
 
+static void fr_window_lock_selection (FrWindow *window, GtkTreePath *pressed_path);
+static void fr_window_unlock_selection (FrWindow *window, gboolean select_pressed_row);
+static GtkTreePath * fr_window_get_list_path_at_pos (FrWindow *window, double x, double y);
+
+
 static void
 list_view_button_pressed_cb (GtkGestureClick *gesture,
 			     gint             n_press,
@@ -3515,7 +3605,28 @@ list_view_button_pressed_cb (GtkGestureClick *gesture,
 	if (selection == NULL)
 		return;
 
-	if ((n_press == 1) && (button == GDK_BUTTON_SECONDARY)) {
+	fr_window_unlock_selection (window, FALSE);
+
+	if ((n_press == 1) && (button == GDK_BUTTON_PRIMARY)) {
+		GdkModifierType  modifiers;
+		GtkTreePath     *path;
+
+		modifiers = gtk_event_controller_get_current_event_state (GTK_EVENT_CONTROLLER (gesture));
+		if ((modifiers & (GDK_CONTROL_MASK | GDK_SHIFT_MASK)) != 0)
+			return;
+
+		path = fr_window_get_list_path_at_pos (window, x, y);
+		if (path == NULL)
+			return;
+
+		if ((fr_window_get_n_selected_files (window) > 1)
+		    && gtk_tree_selection_path_is_selected (selection, path))
+		{
+			fr_window_lock_selection (window, path);
+		}
+		gtk_tree_path_free (path);
+	}
+	else if ((n_press == 1) && (button == GDK_BUTTON_SECONDARY)) {
 		GtkTreePath *path;
 		GtkTreeIter  iter;
 		int	     n_selected;
@@ -3649,6 +3760,490 @@ new_archive_dialog_response_cb (GtkDialog *dialog,
 	fr_new_archive_dialog_get_file (FR_NEW_ARCHIVE_DIALOG (dialog),
 					new_archive_get_file_cb,
 					user_data);
+}
+
+
+static gboolean archive_is_encrypted (FrWindow *window, GList *file_list);
+
+
+/* Dragged files */
+
+
+/* An archive can contain folders without the write permission, and their
+ * content cannot be deleted. */
+static void
+make_folders_writable (const char *path)
+{
+	GDir       *dir;
+	const char *name;
+
+	(void) g_chmod (path, 0700);
+
+	dir = g_dir_open (path, 0, NULL);
+	if (dir == NULL)
+		return;
+
+	while ((name = g_dir_read_name (dir)) != NULL) {
+		g_autofree char *child = g_build_filename (path, name, NULL);
+		GStatBuf         info;
+
+		if ((g_lstat (child, &info) == 0) && S_ISDIR (info.st_mode))
+			make_folders_writable (child);
+	}
+
+	g_dir_close (dir);
+}
+
+
+static void
+remove_temp_dirs_thread (GTask        *task,
+			 gpointer      source_object,
+			 gpointer      task_data,
+			 GCancellable *cancellable)
+{
+	for (GList *scan = task_data; scan; scan = scan->next) {
+		GFile            *temp_dir = scan->data;
+		g_autofree char  *path = g_file_get_path (temp_dir);
+		g_autoptr (GError) error = NULL;
+
+		make_folders_writable (path);
+		if (! _g_file_remove_directory (temp_dir, NULL, &error))
+			g_warning ("Could not delete the folder “%s”: %s", path, error->message);
+	}
+
+	g_task_return_boolean (task, TRUE);
+}
+
+
+static void
+remove_temp_dirs_ready_cb (GObject      *source_object,
+			   GAsyncResult *result,
+			   gpointer      user_data)
+{
+	g_application_release (G_APPLICATION (user_data));
+}
+
+
+/* Takes ownership of @temp_dirs, a GFile list. */
+static void
+remove_temp_dirs_async (GList *temp_dirs)
+{
+	GApplication      *application = g_application_get_default ();
+	g_autoptr (GTask)  task = NULL;
+
+	if (temp_dirs == NULL)
+		return;
+
+	/* do not quit before the folders are deleted */
+	g_application_hold (application);
+
+	task = g_task_new (NULL, NULL, remove_temp_dirs_ready_cb, application);
+	g_task_set_task_data (task, temp_dirs, (GDestroyNotify) _g_object_list_unref);
+	g_task_run_in_thread (task, remove_temp_dirs_thread);
+}
+
+
+static void
+dragged_files_extraction_completed (DraggedData *data,
+				    GList       *files,
+				    GError      *error)
+{
+	FrWindow           *window = data->window;
+	FrWindowPrivate    *private = fr_window_get_instance_private (window);
+	g_autoptr (GError)  local_error = NULL;
+
+	if (! fr_drag_content_is_pending (data->content)
+	    || g_cancellable_is_cancelled (private->cancellable))
+	{
+		local_error = g_error_new_literal (FR_ERROR, FR_ERROR_STOPPED, "");
+	}
+	else if (error != NULL) {
+		/* the error handler assumes that the codes are always from
+		 * the FR_ERROR domain. */
+		if (error->domain == FR_ERROR)
+			local_error = g_error_copy (error);
+		else
+			local_error = g_error_new_literal (FR_ERROR, FR_ERROR_GENERIC, error->message);
+	}
+
+	if (local_error == NULL) {
+		/* The target may still be copying the files when the drag
+		 * ends: keep them until the window is closed. */
+		private->drag_temp_dirs = g_list_prepend (private->drag_temp_dirs, g_steal_pointer (&data->temp_dir));
+		fr_drag_content_set_files (data->content, files);
+	}
+	else {
+		remove_temp_dirs_async (g_list_prepend (NULL, g_steal_pointer (&data->temp_dir)));
+
+		/* After asking the password the files are extracted again, in
+		 * this case let the target wait. */
+		if (! g_error_matches (local_error, FR_ERROR, FR_ERROR_ASK_PASSWORD)
+		    && fr_drag_content_is_pending (data->content))
+		{
+			fr_drag_content_set_error (data->content, local_error);
+		}
+	}
+
+	_archive_operation_completed (window, FR_ACTION_EXTRACTING_FILES, local_error);
+}
+
+
+/* Collects the extracted files, checking that they are all available. */
+static void
+get_dragged_files_thread (GTask        *task,
+			  gpointer      source_object,
+			  gpointer      task_data,
+			  GCancellable *cancellable)
+{
+	DraggedData *data = task_data;
+	GList       *files = NULL;
+
+	for (GList *scan = data->items; scan; scan = scan->next) {
+		const char *path = scan->data;
+		GFile      *file;
+
+		file = fr_get_extracted_file (data->temp_dir, path);
+		if (file == NULL) {
+			g_autofree char *display_name = g_filename_display_name (path);
+
+			_g_object_list_unref (files);
+			g_task_return_new_error (task,
+						 FR_ERROR,
+						 FR_ERROR_GENERIC,
+						 /* Translators: %s is a filename */
+						 _("Could not extract “%s”"),
+						 display_name);
+			return;
+		}
+		files = g_list_prepend (files, file);
+	}
+
+	g_task_return_pointer (task, g_list_reverse (files), (GDestroyNotify) _g_object_list_unref);
+}
+
+
+static void
+get_dragged_files_ready_cb (GObject      *source_object,
+			    GAsyncResult *result,
+			    gpointer      user_data)
+{
+	DraggedData        *data = user_data;
+	g_autoptr (GError)  error = NULL;
+	GList              *files;
+
+	files = g_task_propagate_pointer (G_TASK (result), &error);
+	dragged_files_extraction_completed (data, files, error);
+
+	_g_object_list_unref (files);
+	dragged_data_unref (data);
+}
+
+
+static void
+extract_dragged_files_ready_cb (GObject      *source_object,
+				GAsyncResult *result,
+				gpointer      user_data)
+{
+	DraggedData          *data = user_data;
+	g_autoptr (FrWindow)  window = data->window; /* referenced when starting the extraction */
+	g_autoptr (GError)    error = NULL;
+	g_autoptr (GTask)     task = NULL;
+
+	if (! fr_archive_operation_finish (FR_ARCHIVE (source_object), result, &error)) {
+		dragged_files_extraction_completed (data, NULL, error);
+		dragged_data_unref (data);
+		return;
+	}
+
+	task = g_task_new (window, NULL, get_dragged_files_ready_cb, data);
+	g_task_set_task_data (task, data, NULL);
+	g_task_run_in_thread (task, get_dragged_files_thread);
+}
+
+
+static void
+fr_window_extract_dragged_files (FrWindow    *window,
+				 DraggedData *data)
+{
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+	g_autofree char *temp_path = NULL;
+
+	/* used to extract the files again after asking the password */
+	dragged_data_ref (data);
+	fr_window_set_current_action (window,
+				      FR_BATCH_ACTION_EXTRACT_DRAGGED,
+				      data,
+				      (GFreeFunc) dragged_data_unref);
+
+	if (! fr_drag_content_is_pending (data->content)) {
+		/* cancelled while asking the password */
+		fr_window_reset_current_action (window);
+		return;
+	}
+
+	if (archive_is_encrypted (window, data->file_list) && (private->password == NULL)) {
+		dlg_ask_password (window);
+		return;
+	}
+
+	_archive_operation_started (window, FR_ACTION_EXTRACTING_FILES);
+
+	temp_path = _g_path_get_temp_work_dir (NULL);
+	if (temp_path == NULL) {
+		g_autoptr (GError) error = NULL;
+
+		error = g_error_new_literal (FR_ERROR, FR_ERROR_GENERIC, _("Could not create a temporary folder"));
+		fr_drag_content_set_error (data->content, error);
+		_archive_operation_completed (window, FR_ACTION_EXTRACTING_FILES, error);
+		return;
+	}
+	data->temp_dir = g_file_new_for_path (temp_path);
+
+	g_object_ref (window);
+
+	/* Do not remove the parent folders here, the target only uses the
+	 * last component of the paths.  This way files with the same name
+	 * from different folders do not overwrite each other. */
+	fr_archive_extract (window->archive,
+			    data->file_list,
+			    data->temp_dir,
+			    NULL,
+			    FALSE,
+			    TRUE,
+			    FALSE,
+			    private->password,
+			    private->cancellable,
+			    extract_dragged_files_ready_cb,
+			    dragged_data_ref (data));
+}
+
+
+static gboolean
+selection_is_locked (GtkTreeSelection *selection,
+		     GtkTreeModel     *model,
+		     GtkTreePath      *path,
+		     gboolean          path_currently_selected,
+		     gpointer          user_data)
+{
+	return FALSE;
+}
+
+
+/* GtkTreeView selects the clicked row when the button is pressed. If the row
+ * is part of a multiple selection wait for the button to be released, in order
+ * to allow to drag all the selected rows. */
+static void
+fr_window_lock_selection (FrWindow    *window,
+			  GtkTreePath *pressed_path)
+{
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+
+	private->drag_pressed_path = gtk_tree_path_copy (pressed_path);
+	gtk_tree_selection_set_select_function (gtk_tree_view_get_selection (GTK_TREE_VIEW (private->list_view)),
+						selection_is_locked,
+						NULL,
+						NULL);
+}
+
+
+static void
+fr_window_unlock_selection (FrWindow *window,
+			    gboolean  select_pressed_row)
+{
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+	GtkTreePath     *path;
+
+	path = g_steal_pointer (&private->drag_pressed_path);
+	if (path == NULL)
+		return;
+
+	gtk_tree_selection_set_select_function (gtk_tree_view_get_selection (GTK_TREE_VIEW (private->list_view)),
+						NULL,
+						NULL,
+						NULL);
+	if (select_pressed_row)
+		gtk_tree_view_set_cursor (GTK_TREE_VIEW (private->list_view), path, NULL, FALSE);
+
+	gtk_tree_path_free (path);
+}
+
+
+static GtkTreePath *
+fr_window_get_list_path_at_pos (FrWindow *window,
+				double    x,
+				double    y)
+{
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+	GtkTreeView     *tree_view = GTK_TREE_VIEW (private->list_view);
+	GtkTreePath     *path;
+	int              bx, by;
+
+	gtk_tree_view_convert_widget_to_bin_window_coords (tree_view, x, y, &bx, &by);
+	if (by < 0) /* the column headers */
+		return NULL;
+
+	if (! gtk_tree_view_get_path_at_pos (tree_view, bx, by, &path, NULL, NULL, NULL))
+		return NULL;
+
+	return path;
+}
+
+
+static void
+list_view_button_released_cb (GtkGestureClick *gesture,
+			      int              n_press,
+			      double           x,
+			      double           y,
+			      gpointer         user_data)
+{
+	fr_window_unlock_selection (FR_WINDOW (user_data), TRUE);
+}
+
+
+static void
+list_view_button_cancel_cb (GtkGesture       *gesture,
+			    GdkEventSequence *sequence,
+			    gpointer          user_data)
+{
+	fr_window_unlock_selection (FR_WINDOW (user_data), FALSE);
+}
+
+
+static GdkContentProvider *
+file_list_drag_prepare_cb (GtkDragSource *source,
+			   double         x,
+			   double         y,
+			   gpointer       user_data)
+{
+	FrWindow         *window = user_data;
+	FrWindowPrivate  *private = fr_window_get_instance_private (window);
+	GtkTreeView      *tree_view = GTK_TREE_VIEW (private->list_view);
+	GtkTreeSelection *selection;
+	GtkTreePath      *path;
+	GdkPaintable     *icon;
+	GList            *selected = NULL;
+	DraggedData      *data;
+
+	if ((private->activity_ref > 0)
+	    || private->batch_mode
+	    || ! private->archive_present
+	    || (window->archive == NULL))
+	{
+		return NULL;
+	}
+
+	path = fr_window_get_list_path_at_pos (window, x, y);
+	if (path == NULL)
+		return NULL;
+
+	fr_window_unlock_selection (window, FALSE);
+
+	selection = gtk_tree_view_get_selection (tree_view);
+	if (! gtk_tree_selection_path_is_selected (selection, path)) {
+		gtk_tree_selection_unselect_all (selection);
+		gtk_tree_selection_select_path (selection, path);
+	}
+
+	data = dragged_data_new (window);
+	gtk_tree_selection_selected_foreach (selection, add_selected_from_list_view, &selected);
+	for (GList *scan = selected; scan; scan = scan->next) {
+		FrFileData *fdata = scan->data;
+		char       *item;
+
+		if (fdata->list_dir)
+			item = g_strconcat (fr_window_get_current_location (window), fdata->list_name, NULL);
+		else
+			item = g_strdup (fdata->full_path);
+		data->items = g_list_prepend (data->items, item);
+
+		if (fr_file_data_is_dir (fdata))
+			data->file_list = g_list_concat (get_dir_list_from_path (window, item), data->file_list);
+		else
+			data->file_list = g_list_prepend (data->file_list, g_strdup (fdata->original_path));
+	}
+	g_list_free (selected);
+
+	dragged_data_unref (private->dragged_data);
+	private->dragged_data = data;
+
+	icon = gtk_tree_view_create_row_drag_icon (tree_view, path);
+	gtk_drag_source_set_icon (source, icon, 0, 0);
+	_g_object_unref (icon);
+	gtk_tree_path_free (path);
+
+	return GDK_CONTENT_PROVIDER (g_object_ref (data->content));
+}
+
+
+static void
+file_list_drop_performed_cb (GdkDrag  *drag,
+			     gpointer  user_data)
+{
+	FrWindow        *window = user_data;
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+
+	if ((drag != private->drag) || (private->dragged_data == NULL))
+		return;
+
+	if (private->activity_ref > 0) {
+		dragged_data_cancel (private->dragged_data);
+		return;
+	}
+
+	fr_window_extract_dragged_files (window, private->dragged_data);
+}
+
+
+static void
+file_list_drag_begin_cb (GtkDragSource *source,
+			 GdkDrag       *drag,
+			 gpointer       user_data)
+{
+	FrWindow        *window = user_data;
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+
+	g_set_object (&private->drag, drag);
+
+	/* Some targets, such as Nautilus, request the data as soon as the
+	 * pointer is over them.  Wait for the drop before extracting. */
+	g_signal_connect_object (drag,
+				 "drop-performed",
+				 G_CALLBACK (file_list_drop_performed_cb),
+				 window,
+				 0);
+}
+
+
+static gboolean
+file_list_drag_cancel_cb (GtkDragSource       *source,
+			  GdkDrag             *drag,
+			  GdkDragCancelReason  reason,
+			  gpointer             user_data)
+{
+	FrWindow        *window = user_data;
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+
+	if ((private->dragged_data == NULL) || ! fr_drag_content_is_pending (private->dragged_data->content))
+		return FALSE;
+
+	dragged_data_cancel (private->dragged_data);
+	if (private->dragged_data->temp_dir != NULL)
+		fr_window_stop (window);
+
+	return FALSE;
+}
+
+
+static void
+file_list_drag_end_cb (GtkDragSource *source,
+		       GdkDrag       *drag,
+		       gboolean       delete_data,
+		       gpointer       user_data)
+{
+	FrWindow        *window = user_data;
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+
+	g_clear_object (&private->drag);
 }
 
 
@@ -4674,10 +5269,10 @@ fr_window_construct (FrWindow *window)
 	private->reload_archive = FALSE;
 	private->archive_file = NULL;
 
-	private->drag_destination_folder = NULL;
-	private->drag_base_dir = NULL;
-	private->drag_error = NULL;
-	private->drag_file_list = NULL;
+	private->dragged_data = NULL;
+	private->drag = NULL;
+	private->drag_pressed_path = NULL;
+	private->drag_temp_dirs = NULL;
 
 	private->batch_mode = FALSE;
 	private->batch_action_list = NULL;
@@ -4758,7 +5353,36 @@ fr_window_construct (FrWindow *window)
 			  "pressed",
 			  G_CALLBACK (list_view_button_pressed_cb),
 			  window);
+	g_signal_connect (gesture_click,
+			  "released",
+			  G_CALLBACK (list_view_button_released_cb),
+			  window);
+	g_signal_connect (gesture_click,
+			  "cancel",
+			  G_CALLBACK (list_view_button_cancel_cb),
+			  window);
 	gtk_widget_add_controller (GTK_WIDGET (private->list_view), GTK_EVENT_CONTROLLER (gesture_click));
+
+	GtkDragSource *drag_source = gtk_drag_source_new ();
+	gtk_drag_source_set_actions (drag_source, GDK_ACTION_COPY);
+	gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (drag_source), GTK_PHASE_CAPTURE);
+	g_signal_connect (drag_source,
+			  "prepare",
+			  G_CALLBACK (file_list_drag_prepare_cb),
+			  window);
+	g_signal_connect (drag_source,
+			  "drag-begin",
+			  G_CALLBACK (file_list_drag_begin_cb),
+			  window);
+	g_signal_connect (drag_source,
+			  "drag-cancel",
+			  G_CALLBACK (file_list_drag_cancel_cb),
+			  window);
+	g_signal_connect (drag_source,
+			  "drag-end",
+			  G_CALLBACK (file_list_drag_end_cb),
+			  window);
+	gtk_widget_add_controller (GTK_WIDGET (private->list_view), GTK_EVENT_CONTROLLER (drag_source));
 
 	/*g_signal_connect (GTK_TREE_VIEW (private->list_view),
 			  "motion_notify_event",
@@ -8787,6 +9411,12 @@ fr_window_exec_batch_action (FrWindow      *window,
 		dlg_extract (NULL, window);
 		break;
 
+	case FR_BATCH_ACTION_EXTRACT_DRAGGED:
+		debug (DEBUG_INFO, "[BATCH] EXTRACT DRAGGED\n");
+
+		fr_window_extract_dragged_files (window, (DraggedData *) action->data);
+		break;
+
 	case FR_BATCH_ACTION_RENAME:
 		debug (DEBUG_INFO, "[BATCH] RENAME\n");
 
@@ -9201,10 +9831,8 @@ fr_window_dnd_extraction_finished (FrWindow *window,
 				   gboolean  error)
 {
 	FrWindowPrivate *private = fr_window_get_instance_private (window);
-	if (private->dnd_extract_is_running == TRUE) {
-		private->dnd_extract_is_running = FALSE;
-		private->dnd_extract_finished_with_error = error;
-	}
+	if (error && (private->current_action.type == FR_BATCH_ACTION_EXTRACT_DRAGGED))
+		dragged_data_cancel ((DraggedData *) private->current_action.data);
 }
 
 
