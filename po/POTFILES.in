@@ -82,6 +82,8 @@ src/fr-command-zoo.c
 src/fr-command-zoo.h
 src/fr-command.c
 src/fr-command.h
+src/fr-drag-content.c
+src/fr-drag-content.h
 src/fr-error.c
 src/fr-error.h
 src/fr-file-data.c

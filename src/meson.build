@@ -35,6 +35,7 @@ source_files = files(
   'fr-command-unstuff.c',
   'fr-command-zip.c',
   'fr-command-zoo.c',
+  'fr-drag-content.c',
   'fr-error.c',
   'fr-file-data.c',
   'fr-file-selector-dialog.c',
@@ -80,6 +81,7 @@ fr_headers = files(
   'fr-command-zip.h',
   'fr-command-zoo.h',
   'fr-command.h',
+  'fr-drag-content.h',
   'fr-error.h',
   'fr-file-data.h',
   'fr-file-selector-dialog.h',
@@ -194,6 +196,23 @@ test(
   executable(
     'test-safe-path',
     sources: ['test-safe-path.c', 'glib-utils.c'],
+    dependencies: [
+      libm_dep,
+      thread_dep,
+      glib_dep,
+      gthread_dep,
+      gtk_dep,
+    ],
+    include_directories: config_inc,
+    c_args: c_args,
+  ),
+)
+
+test(
+  'drag-content',
+  executable(
+    'test-drag-content',
+    sources: ['test-drag-content.c', 'fr-drag-content.c', 'glib-utils.c'],
     dependencies: [
       libm_dep,
       thread_dep,
