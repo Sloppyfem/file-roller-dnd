@@ -54,6 +54,8 @@
 #include "preferences.h"
 #include "typedefs.h"
 
+#define MAX_DRAG_ICON_ROWS 10
+#define DRAG_ICON_PADDING 6
 #define LAST_OUTPUT_SCHEMA_NAME "LastOutput"
 #define MAX_HISTORY_LEN 5
 #define ACTIVITY_DELAY 100
@@ -4109,6 +4111,76 @@ list_view_button_cancel_cb (GtkGesture       *gesture,
 }
 
 
+/* A list with the dragged rows, long selections are truncated to keep the
+ * icon at a reasonable size. */
+static GdkPaintable *
+fr_window_create_drag_icon (FrWindow *window)
+{
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+	GtkWidget       *widget = private->list_view;
+	GtkTreeView     *tree_view = GTK_TREE_VIEW (widget);
+	GtkSnapshot     *snapshot;
+	GList           *rows;
+	int              n_rows = 0;
+	int              n_more;
+	int              width = 0;
+	int              height = 0;
+
+	snapshot = gtk_snapshot_new ();
+	rows = gtk_tree_selection_get_selected_rows (gtk_tree_view_get_selection (tree_view), NULL);
+	for (GList *scan = rows; scan && (n_rows < MAX_DRAG_ICON_ROWS); scan = scan->next) {
+		GdkPaintable *row;
+		int           row_width;
+		int           row_height;
+
+		n_rows++;
+		row = gtk_tree_view_create_row_drag_icon (tree_view, scan->data);
+		if (row == NULL)
+			continue;
+
+		row_width = gdk_paintable_get_intrinsic_width (row);
+		row_height = gdk_paintable_get_intrinsic_height (row);
+		gtk_snapshot_save (snapshot);
+		gtk_snapshot_translate (snapshot, &GRAPHENE_POINT_INIT (0, height));
+		gdk_paintable_snapshot (row, snapshot, row_width, row_height);
+		gtk_snapshot_restore (snapshot);
+
+		width = MAX (width, row_width);
+		height += row_height;
+
+		g_object_unref (row);
+	}
+
+	n_more = g_list_length (rows) - n_rows;
+	if (n_more > 0) {
+		GtkStyleContext *context = gtk_widget_get_style_context (widget);
+		PangoLayout     *layout;
+		char            *text;
+		int              text_width;
+		int              text_height;
+
+		text = g_strdup_printf (ngettext ("and %d more", "and %d more", n_more), n_more);
+		layout = gtk_widget_create_pango_layout (widget, text);
+		pango_layout_get_pixel_size (layout, &text_width, &text_height);
+		text_height += DRAG_ICON_PADDING * 2;
+		gtk_snapshot_render_background (snapshot, context, 0, height, width, text_height);
+		gtk_snapshot_render_layout (snapshot,
+					    context,
+					    (width - text_width) / 2,
+					    height + DRAG_ICON_PADDING,
+					    layout);
+		height += text_height;
+
+		g_object_unref (layout);
+		g_free (text);
+	}
+
+	g_list_free_full (rows, (GDestroyNotify) gtk_tree_path_free);
+
+	return gtk_snapshot_free_to_paintable (snapshot, &GRAPHENE_SIZE_INIT (width, height));
+}
+
+
 static GdkContentProvider *
 file_list_drag_prepare_cb (GtkDragSource *source,
 			   double         x,
@@ -4166,7 +4238,7 @@ file_list_drag_prepare_cb (GtkDragSource *source,
 	dragged_data_unref (private->dragged_data);
 	private->dragged_data = data;
 
-	icon = gtk_tree_view_create_row_drag_icon (tree_view, path);
+	icon = fr_window_create_drag_icon (window);
 	gtk_drag_source_set_icon (source, icon, 0, 0);
 	_g_object_unref (icon);
 	gtk_tree_path_free (path);
