@@ -4407,6 +4407,24 @@ fr_window_on_dropped_files (FrWindow *window,
 
 
 static gboolean
+fr_window_on_drop_accept (GtkDropTarget *target,
+			  GdkDrop       *drop,
+			  gpointer       user_data)
+{
+	FrWindow        *window = user_data;
+	FrWindowPrivate *private = fr_window_get_instance_private (window);
+
+	/* do not add to the archive the files dragged from the archive itself */
+	if ((private->drag != NULL) && (gdk_drop_get_drag (drop) == private->drag))
+		return FALSE;
+
+	/* same conditions of the default handler */
+	return ((gdk_drop_get_actions (drop) & gtk_drop_target_get_actions (target)) != 0)
+		&& gdk_content_formats_match (gtk_drop_target_get_formats (target), gdk_drop_get_formats (drop));
+}
+
+
+static gboolean
 fr_window_on_drop (GtkDropTarget *target,
 		   const GValue  *value,
 		   double         x,
@@ -5523,6 +5541,7 @@ fr_window_construct (FrWindow *window)
 
 	GtkDropTarget *target = gtk_drop_target_new (G_TYPE_INVALID, GDK_ACTION_COPY);
 	gtk_drop_target_set_gtypes (target, (GType[3]) { GDK_TYPE_FILE_LIST, G_TYPE_FILE, }, 2);
+	g_signal_connect (target, "accept", G_CALLBACK (fr_window_on_drop_accept), window);
 	g_signal_connect (target, "drop", G_CALLBACK (fr_window_on_drop), window);
 	gtk_widget_add_controller (GTK_WIDGET (window), GTK_EVENT_CONTROLLER (target));
 
